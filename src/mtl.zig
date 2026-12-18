@@ -13,7 +13,10 @@ const types = @import("types.zig");
 
 const isWhitespace = lex.isWhitespace;
 const parseInt = lex.parseInt;
-const parseFloat = lex.parseFloat;
+// Out of line so each MTL opcode doesn't inline the float fast path.
+inline fn parseFloat(ptr: [*]const u8, val: *f32) [*]const u8 {
+    return @call(.never_inline, lex.parseFloatMtl, .{ ptr, val });
+}
 const skipLine = lex.skipLine;
 const skipName = lex.skipName;
 const skipWhitespace = lex.skipWhitespace;
@@ -53,9 +56,9 @@ fn readMap(parser: *obj.Parser, ptr: [*]const u8, idx: *u32) Error![*]const u8 {
     // Empty map name (for example, a bare `map_Kd` line) means "no texture".
     if (s == e) return p;
 
-    const i = for (parser.textures.items, 0..) |texture, index| {
-        if (stringEqual(texture.name, s, e)) break index;
-    } else parser.textures.items.len;
+    // Out of line so the MTL opcode handler doesn't carry lookup setup.
+    const found = try @call(.never_inline, obj.Parser.findTextureIndex, .{ parser, s, e });
+    const i: usize = if (found) |value| @as(usize, value) else parser.textures.items.len;
 
     if (i == parser.textures.items.len) {
         const name = try stringCopy(gpa, s, e);

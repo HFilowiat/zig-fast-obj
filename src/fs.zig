@@ -18,6 +18,9 @@ const Mesh = types.Mesh;
 /// reports an OBJ it can't open as `CannotOpenFile`).
 pub const Error = obj.Error || error{CannotOpenFile};
 
+/// Below this size the read loop beats mmap.
+const mmap_threshold: usize = 1024 * 1024;
+
 /// Base path for relative material/texture references
 pub fn extractBase(path: []const u8) ?[]const u8 {
     const sep = std.mem.lastIndexOfAny(u8, path, "/\\") orelse return null;
@@ -49,9 +52,6 @@ pub fn readFileIn(
     path: []const u8,
     options: obj.Options,
 ) Error!Mesh {
-    const bytes = try readFileExact(dir, io, gpa, path);
-    defer gpa.free(bytes);
-
     var opts = options;
 
     if (opts.base.len == 0) {
@@ -64,7 +64,51 @@ pub fn readFileIn(
         opts.mtlLoader = .{ .ctx = &loader_ctx, .loadFn = LoaderCtx.load };
     }
 
-    return obj.parse(gpa, bytes, opts);
+    const file = dir.openFile(io, path, .{ .allow_directory = false }) catch
+        return error.CannotOpenFile;
+    defer file.close(io);
+
+    const stat = file.stat(io) catch return error.CannotOpenFile;
+    if (stat.kind != .file) return error.CannotOpenFile;
+    const size = std.math.cast(usize, stat.size) orelse return error.CannotOpenFile;
+
+    var parser = obj.Parser.init(gpa, opts);
+    defer parser.deinit();
+
+    if (size != 0) {
+        if (size > mmap_threshold) {
+            const mapped: ?std.Io.File.MemoryMap = file.createMemoryMap(io, .{
+                .len = size,
+                .protection = .{ .read = true, .write = false },
+            }) catch null;
+
+            if (mapped) |mm_const| {
+                var mm = mm_const;
+                defer mm.destroy(io);
+                try parser.parseSlice(mm.memory);
+                return parser.finalize();
+            }
+        }
+
+        try streamFile(&parser, file, io);
+    }
+
+    return parser.finalize();
+}
+
+/// Falls back to chunked reads when the `Io` implementation can't map
+/// the file.
+fn streamFile(parser: *obj.Parser, file: std.Io.File, io: std.Io) Error!void {
+    var buf: [64 * 1024]u8 = undefined;
+
+    while (true) {
+        const n = file.readStreaming(io, &.{buf[0..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return error.CannotOpenFile,
+        };
+        if (n == 0) break;
+        try parser.parseSlice(buf[0..n]);
+    }
 }
 
 /// `obj.MtlLoader` implementation rooted at a directory.
@@ -74,7 +118,7 @@ const LoaderCtx = struct {
 
     fn load(ctx: *anyopaque, gpa: Allocator, joined: []const u8) Allocator.Error!?[]u8 {
         const self: *LoaderCtx = @ptrCast(@alignCast(ctx));
-        return readFileExact(self.dir, self.io, gpa, joined) catch |err| switch (err) {
+        return readFileTerminated(self.dir, self.io, gpa, joined) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // An unreadable library counts as missing, like fast_obj
             // does. `options.missingMtl` decides what happens next.
@@ -83,10 +127,11 @@ const LoaderCtx = struct {
     }
 };
 
-/// Reads a whole file into one allocation of the exact size.
+/// Reads a whole file into one allocation of size + 1 and appends '\n'.
 /// `Dir.readFileAlloc` grows a list geometrically and shrinks it
-/// afterwards, which copies a large OBJ several times.
-fn readFileExact(dir: std.Io.Dir, io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
+/// afterwards, which copies the file several times. Material libraries
+/// still come in as one slice.
+fn readFileTerminated(dir: std.Io.Dir, io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
     const file = dir.openFile(io, path, .{ .allow_directory = false }) catch
         return error.CannotOpenFile;
     defer file.close(io);
@@ -95,14 +140,15 @@ fn readFileExact(dir: std.Io.Dir, io: std.Io, gpa: Allocator, path: []const u8) 
     if (stat.kind != .file) return error.CannotOpenFile;
 
     const size = std.math.cast(usize, stat.size) orelse return error.CannotOpenFile;
-    const bytes = gpa.alloc(u8, size) catch return error.OutOfMemory;
+    const bytes = gpa.alloc(u8, size + 1) catch return error.OutOfMemory;
     errdefer gpa.free(bytes);
 
-    if (bytes.len != 0) {
-        var buffers = [_][]u8{bytes};
+    if (size != 0) {
+        var buffers = [_][]u8{bytes[0..size]};
         var file_reader = file.reader(io, &.{});
         file_reader.interface.readVecAll(&buffers) catch return error.CannotOpenFile;
     }
+    bytes[size] = '\n';
 
     return bytes;
 }
@@ -344,7 +390,7 @@ test "readFile parses an empty OBJ file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Exercises the exact size read of an empty file.
+    // Exercises the read path for an empty file.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty.obj", .data = "" });
     const path = try tmpFilePath(gpa, &tmp, "empty.obj");
     defer gpa.free(path);

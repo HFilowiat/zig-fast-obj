@@ -35,7 +35,7 @@ const stringFixSeparators = lex.stringFixSeparators;
 
 pub const Error = Allocator.Error || error{MissingMtl};
 
-/// Errors from `parseTerminated` / `Parser.parseSlice`
+/// Errors from `parseTerminated`
 pub const ParseError = Error || error{NotTerminated};
 
 /// One preloaded material library, passed in `Options.mtls`.
@@ -138,6 +138,17 @@ pub const Options = struct {
 /// Whether `parseFace` is reading an `f` face or an `l` polyline.
 const EntryKind = enum { face, line };
 
+/// Lists at or above this size get hash lookups instead of linear scans.
+const name_index_threshold = 16;
+
+/// Lazy lookup tables for material and texture names.
+const NameIndices = struct {
+    materialIndex: std.StringHashMapUnmanaged(u32) = .empty,
+    materialIndexSynced: usize = 0,
+    textureIndex: std.StringHashMapUnmanaged(u32) = .empty,
+    textureIndexSynced: usize = 0,
+};
+
 pub const Parser = struct {
     gpa: Allocator,
 
@@ -173,6 +184,10 @@ pub const Parser = struct {
     /// Names resolved through `options.mtlLoader`, as owned copies. A
     /// repeated `mtllib` doesn't load the same library twice.
     loadedNames: std.ArrayList([]const u8) = .empty,
+    /// Partial trailing line carried between `parseSlice` calls.
+    pending: std.ArrayList(u8) = .empty,
+    /// Lazy lookup tables for material and texture names.
+    nameIndices: ?*NameIndices = null,
 
     pub fn init(gpa: Allocator, options: Options) Parser {
         return .{
@@ -209,6 +224,12 @@ pub const Parser = struct {
         self.corners.deinit(gpa);
         self.loadedMtls.deinit(gpa);
         self.loadedNames.deinit(gpa);
+        self.pending.deinit(gpa);
+        if (self.nameIndices) |cache| {
+            cache.materialIndex.deinit(gpa);
+            cache.textureIndex.deinit(gpa);
+            gpa.destroy(cache);
+        }
 
         self.* = .{ .gpa = gpa };
     }
@@ -239,9 +260,9 @@ pub const Parser = struct {
         var p = ptr;
         var v: Vec3 = undefined;
 
-        for (0..3) |i| {
-            p = parseFloat(p, &v[i]);
-        }
+        p = parseFloat(p, &v[0]);
+        p = parseFloat(p, &v[1]);
+        p = parseFloat(p, &v[2]);
 
         const target = self.positions.items.len;
         try self.positions.append(self.gpa, v);
@@ -249,9 +270,9 @@ pub const Parser = struct {
         p = skipWhitespace(p);
         if (!isNewline(p[0])) {
             var c: Vec3 = undefined;
-            for (0..3) |i| {
-                p = parseFloat(p, &c[i]);
-            }
+            p = parseFloat(p, &c[0]);
+            p = parseFloat(p, &c[1]);
+            p = parseFloat(p, &c[2]);
 
             if (self.colors.items.len < target) {
                 try self.colors.appendNTimes(
@@ -271,9 +292,8 @@ pub const Parser = struct {
         var p = ptr;
         var v: Vec2 = undefined;
 
-        for (0..2) |i| {
-            p = parseFloat(p, &v[i]);
-        }
+        p = parseFloat(p, &v[0]);
+        p = parseFloat(p, &v[1]);
 
         try self.texcoords.append(self.gpa, v);
 
@@ -285,19 +305,32 @@ pub const Parser = struct {
         var p = ptr;
         var v: Vec3 = undefined;
 
-        for (0..3) |i| {
-            p = parseFloat(p, &v[i]);
-        }
+        p = parseFloat(p, &v[0]);
+        p = parseFloat(p, &v[1]);
+        p = parseFloat(p, &v[2]);
 
         try self.normals.append(self.gpa, v);
 
         return p;
     }
 
-    fn parseFace(self: *Parser, ptr: [*]const u8, kind: EntryKind) Error![*]const u8 {
+    inline fn parseFace(self: *Parser, ptr: [*]const u8, kind: EntryKind) Error![*]const u8 {
+        if (self.options.attributes == .all) {
+            return self.parseFaceMode(ptr, kind, true);
+        }
+        return self.parseFaceMode(ptr, kind, false);
+    }
+
+    fn parseFaceMode(
+        self: *Parser,
+        ptr: [*]const u8,
+        kind: EntryKind,
+        comptime keep_attributes: bool,
+    ) Error![*]const u8 {
         var p = skipWhitespace(ptr);
         var count: u32 = 0;
         const index_start = self.corners.items.len;
+        try self.corners.ensureUnusedCapacity(self.gpa, 3);
 
         // Attribute arrays can't change while a single face is read.
         // Resolve the bases for negative indices once.
@@ -327,13 +360,14 @@ pub const Parser = struct {
             } else if (v > 0) {
                 vn.position = @as(u32, @intCast(v)) - 1;
             } else {
+                @branchHint(.unlikely);
                 // Drop the whole malformed face, including corners
                 // already appended for it.
                 self.corners.shrinkRetainingCapacity(index_start);
                 return p;
             }
 
-            if (self.options.attributes == .all) {
+            if (keep_attributes) {
                 if (t < 0) {
                     vn.texcoord = tcount +% @as(u32, @bitCast(t));
                 } else if (t > 0) {
@@ -347,7 +381,11 @@ pub const Parser = struct {
                 }
             }
 
-            try self.corners.append(self.gpa, vn);
+            if (self.corners.items.len < self.corners.capacity) {
+                self.corners.appendAssumeCapacity(vn);
+            } else {
+                try self.corners.append(self.gpa, vn);
+            }
             count += 1;
 
             p = skipWhitespace(p);
@@ -409,15 +447,64 @@ pub const Parser = struct {
         return p;
     }
 
+    fn findMaterialIndex(self: *Parser, s: [*]const u8, e: [*]const u8) Allocator.Error!?u32 {
+        if (self.materials.items.len < name_index_threshold) {
+            for (self.materials.items, 0..) |material, i| {
+                if (stringEqual(material.name, s, e)) return @intCast(i);
+            }
+            return null;
+        }
+        const cache = self.nameIndices orelse blk: {
+            const created = try self.gpa.create(NameIndices);
+            created.* = .{};
+            self.nameIndices = created;
+            break :blk created;
+        };
+        if (cache.materialIndexSynced != self.materials.items.len) {
+            for (self.materials.items[cache.materialIndexSynced..], cache.materialIndexSynced..) |material, i| {
+                const gop = try cache.materialIndex.getOrPut(self.gpa, material.name);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            }
+            cache.materialIndexSynced = self.materials.items.len;
+        }
+        const key = s[0..(@intFromPtr(e) - @intFromPtr(s))];
+        return cache.materialIndex.get(key);
+    }
+
+    /// Returns the first texture matching [s, e), or null.
+    pub fn findTextureIndex(self: *Parser, s: [*]const u8, e: [*]const u8) Allocator.Error!?u32 {
+        if (self.textures.items.len < name_index_threshold) {
+            for (self.textures.items, 0..) |texture, i| {
+                if (stringEqual(texture.name, s, e)) return @intCast(i);
+            }
+            return null;
+        }
+        const cache = self.nameIndices orelse blk: {
+            const created = try self.gpa.create(NameIndices);
+            created.* = .{};
+            self.nameIndices = created;
+            break :blk created;
+        };
+        if (cache.textureIndexSynced != self.textures.items.len) {
+            for (self.textures.items[cache.textureIndexSynced..], cache.textureIndexSynced..) |texture, i| {
+                const gop = try cache.textureIndex.getOrPut(self.gpa, texture.name);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            }
+            cache.textureIndexSynced = self.textures.items.len;
+        }
+        const key = s[0..(@intFromPtr(e) - @intFromPtr(s))];
+        return cache.textureIndex.get(key);
+    }
+
     fn parseUsemtl(self: *Parser, ptr: [*]const u8) Error![*]const u8 {
         var p = skipWhitespace(ptr);
         const s = p;
         p = skipName(p);
         const e = p;
 
-        const idx = for (self.materials.items, 0..) |material, i| {
-            if (stringEqual(material.name, s, e)) break i;
-        } else self.materials.items.len;
+        // Out of line so the directive loop doesn't carry lookup setup.
+        const found = try @call(.never_inline, Parser.findMaterialIndex, .{ self, s, e });
+        const idx: usize = if (found) |value| @as(usize, value) else self.materials.items.len;
 
         if (idx == self.materials.items.len) {
             const name = try stringCopy(self.gpa, s, e);
@@ -590,7 +677,8 @@ pub const Parser = struct {
                 'u' => {
                     p += 1;
                     if (p[0] == 's' and p[1] == 'e' and p[2] == 'm' and p[3] == 't' and p[4] == 'l' and isWhitespace(p[5])) {
-                        p = try self.parseUsemtl(p + 5);
+                        // Out of line to keep the directive loop compact.
+                        p = try @call(.never_inline, Parser.parseUsemtl, .{ self, p + 5 });
                     }
                 },
 
@@ -613,19 +701,53 @@ pub const Parser = struct {
         }
     }
 
-    /// Public incremental entry point. Checks for a trailing newline
-    /// instead of padding a copy, then parses in place.
-    pub fn parseSlice(self: *Parser, bytes: []const u8) ParseError!void {
-        if (bytes.len != 0 and bytes[bytes.len - 1] != '\n')
-            return error.NotTerminated;
-        try self.parseBuffer(bytes.ptr, bytes.ptr + bytes.len);
+    /// Public incremental entry point. Parses one chunk, which may
+    /// split a line across calls. Complete lines parse in place. An
+    /// incomplete trailing line is copied and held until the next chunk
+    /// or `finalize`.
+    pub fn parseSlice(self: *Parser, bytes: []const u8) Error!void {
+        if (bytes.len == 0) return;
+
+        var input = bytes;
+
+        if (self.pending.items.len != 0) {
+            const nl = std.mem.indexOfScalar(u8, input, '\n') orelse {
+                try self.pending.appendSlice(self.gpa, input);
+                return;
+            };
+            try self.pending.appendSlice(self.gpa, input[0 .. nl + 1]);
+            try self.parseBuffer(self.pending.items.ptr, self.pending.items.ptr + self.pending.items.len);
+            self.pending.clearRetainingCapacity();
+
+            input = input[nl + 1 ..];
+            if (input.len == 0) return;
+        }
+
+        if (input[input.len - 1] == '\n') {
+            try self.parseBuffer(input.ptr, input.ptr + input.len);
+            return;
+        }
+
+        const last = std.mem.lastIndexOfScalar(u8, input, '\n') orelse {
+            try self.pending.appendSlice(self.gpa, input);
+            return;
+        };
+
+        try self.parseBuffer(input.ptr, input.ptr + last + 1);
+        try self.pending.appendSlice(self.gpa, input[last + 1 ..]);
     }
 
     /// Turns the parser into the final mesh (the tail of
-    /// fast_obj_read). Flushes the pending object/group and hands over
-    /// every array as an exact length owned slice. The parser stays
-    /// valid and needs deinit.
-    pub fn finalize(self: *Parser) Allocator.Error!Mesh {
+    /// fast_obj_read). Flushes any pending partial line and the pending
+    /// object/group, then hands over every array as an exact length
+    /// owned slice. The parser stays valid and needs deinit.
+    pub fn finalize(self: *Parser) Error!Mesh {
+        if (self.pending.items.len != 0) {
+            try self.pending.append(self.gpa, '\n');
+            try self.parseBuffer(self.pending.items.ptr, self.pending.items.ptr + self.pending.items.len);
+            self.pending.clearRetainingCapacity();
+        }
+
         try self.flushObject();
         try self.flushGroup();
 
@@ -653,27 +775,24 @@ pub const Parser = struct {
 
 /// Parses one OBJ buffer into an owned mesh.
 ///
-/// The buffer doesn't need a trailing newline. Parses a padded copy when
-/// it lacks one (the scanners rely on the terminator). The mesh owns
-/// every array and string it returns. Caller may free `objBytes` and every
-/// slice in `options` as soon as the call returns.
-///
-/// Use `parseTerminated` when the buffer already ends in `\n` to avoid
-/// the extra allocation.
+/// The buffer doesn't need a trailing newline, an unterminated trailing
+/// line is copied before parsing. The mesh owns every array and string
+/// it returns. Caller may free `objBytes` and every slice in `options`
+/// as soon as the call returns.
 pub fn parse(gpa: Allocator, objBytes: []const u8, options: Options) Error!Mesh {
-    var src = try lex.terminated(gpa, objBytes);
-    defer src.deinit(gpa);
-
     var parser = Parser.init(gpa, options);
     defer parser.deinit();
 
-    try parser.parseBuffer(src.buf.ptr, src.buf.ptr + src.buf.len);
+    try parser.parseSlice(objBytes);
     return parser.finalize();
 }
 
 /// Parses without a padded copy. The buffer must already end in `\n` (or
 /// be empty). Returns `error.NotTerminated` otherwise.
 pub fn parseTerminated(gpa: Allocator, objBytes: []const u8, options: Options) ParseError!Mesh {
+    if (objBytes.len != 0 and objBytes[objBytes.len - 1] != '\n')
+        return error.NotTerminated;
+
     var parser = Parser.init(gpa, options);
     defer parser.deinit();
 

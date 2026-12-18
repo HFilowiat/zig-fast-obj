@@ -48,7 +48,7 @@ inline fn isExponent(c: u8) bool {
 }
 
 /// Scans to the end of the current line, then trims trailing whitespace.
-pub fn skipName(ptr: [*]const u8) [*]const u8 {
+pub inline fn skipName(ptr: [*]const u8) [*]const u8 {
     var p = ptr;
 
     while (!isNewline(p[0])) p += 1;
@@ -60,7 +60,7 @@ pub fn skipName(ptr: [*]const u8) [*]const u8 {
     return ptr + i;
 }
 
-pub fn skipWhitespace(ptr: [*]const u8) [*]const u8 {
+pub inline fn skipWhitespace(ptr: [*]const u8) [*]const u8 {
     var p = ptr;
 
     while (isWhitespace(p[0])) p += 1;
@@ -71,7 +71,7 @@ pub fn skipWhitespace(ptr: [*]const u8) [*]const u8 {
 /// Returns a pointer one past the next newline (fast_obj's skip_line
 /// increments the pointer while testing, which consumes a pointer sitting
 /// on the newline too). Input must end in a newline.
-pub fn skipLine(ptr: [*]const u8) [*]const u8 {
+pub inline fn skipLine(ptr: [*]const u8) [*]const u8 {
     var p = ptr;
 
     while (!isNewline(p[0])) p += 1;
@@ -111,7 +111,7 @@ pub fn terminated(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.E
 /// whitespace, and has no overflow guard. Reads digits only. Arithmetic
 /// wraps like the C loop would on typical compilers, instead of
 /// triggering Zig's safety checks (C signed overflow is UB).
-pub fn parseInt(ptr: [*]const u8, val: *i32) [*]const u8 {
+pub inline fn parseInt(ptr: [*]const u8, val: *i32) [*]const u8 {
     var p = ptr;
 
     var sign: i32 = 1;
@@ -131,12 +131,74 @@ pub fn parseInt(ptr: [*]const u8, val: *i32) [*]const u8 {
     return p;
 }
 
-/// Exact port of fast_obj's parse_float with f64 accumulators, power
-/// tables for the exponent, final narrowing cast to f32. Never fails.
-/// Garbage input yields 0.0.
+/// Exact port of fast_obj's parse_float. Accumulates up to 15 integer
+/// and fraction digits in u64, where both stay exact in f64, and defers
+/// to `parseFloatSlow` for longer runs. The exponent and narrowing cast
+/// match fast_obj. Never fails. Garbage input yields 0.0.
 ///
 /// An exponent >= maxPower multiplies by 0.0 for both signs.
-pub fn parseFloat(ptr: [*]const u8, val: *f32) [*]const u8 {
+inline fn parseFloatFast(ptr: [*]const u8, val: *f32) [*]const u8 {
+    var p = skipWhitespace(ptr);
+
+    var sign: f64 = 1.0;
+    if (p[0] == '-') {
+        sign = -1.0;
+        p += 1;
+    } else if (p[0] == '+') {
+        p += 1;
+    }
+
+    var int_value: u64 = 0;
+    var int_digits: usize = 0;
+    while (int_digits < 15 and isDigit(p[0])) : (p += 1) {
+        int_value = int_value * 10 + @as(u64, @intCast(p[0] - '0'));
+        int_digits += 1;
+    }
+    if (isDigit(p[0])) return @call(.never_inline, parseFloatSlow, .{ ptr, val });
+
+    if (p[0] == '.') p += 1;
+
+    var frac_value: u64 = 0;
+    var frac_digits: usize = 0;
+    while (frac_digits < 15 and isDigit(p[0])) : (p += 1) {
+        frac_value = frac_value * 10 + @as(u64, @intCast(p[0] - '0'));
+        frac_digits += 1;
+    }
+    if (isDigit(p[0])) return @call(.never_inline, parseFloatSlow, .{ ptr, val });
+
+    var num: f64 = @floatFromInt(int_value);
+    const fra: f64 = @floatFromInt(frac_value);
+    num += fra / power10Pos[frac_digits];
+
+    if (isExponent(p[0])) {
+        p += 1;
+
+        var powers: *const [maxPower]f64 = &power10Pos;
+        if (p[0] == '+') {
+            p += 1;
+        } else if (p[0] == '-') {
+            p += 1;
+            powers = &power10Neg;
+        }
+
+        // C accumulates into unsigned int, which makes wraparound on
+        // absurdly long exponent digit runs defined behavior there and here.
+        var eval: u32 = 0;
+        while (isDigit(p[0])) : (p += 1) {
+            const digit: u32 = @intCast(p[0] - '0');
+            eval = eval *% 10 +% digit;
+        }
+
+        num *= if (eval >= maxPower) 0.0 else powers[eval];
+    }
+
+    val.* = @floatCast(sign * num);
+
+    return p;
+}
+
+/// Slow path for long digit runs outside the exact-integer fast path.
+fn parseFloatSlow(ptr: [*]const u8, val: *f32) [*]const u8 {
     var p = skipWhitespace(ptr);
 
     var sign: f64 = 1.0;
@@ -190,6 +252,16 @@ pub fn parseFloat(ptr: [*]const u8, val: *f32) [*]const u8 {
     val.* = @floatCast(sign * num);
 
     return p;
+}
+
+pub inline fn parseFloat(ptr: [*]const u8, val: *f32) [*]const u8 {
+    return parseFloatFast(ptr, val);
+}
+
+/// Out-of-line MTL entry point. Keeps the float fast path from being
+/// copied into every MTL opcode branch.
+pub fn parseFloatMtl(ptr: [*]const u8, val: *f32) [*]const u8 {
+    return parseFloatFast(ptr, val);
 }
 
 /// Copies half open range [s, e) into a fresh slice owned by the
